@@ -341,7 +341,7 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             
             arr = np.concatenate([arr, mask], axis=-1)
 
-            image = Image.fromarray(np.array(arr * 255.0, dtype=np.byte), "RGBA" if arr.shape[-1] == 4 else "RGB")
+            image = Image.fromarray(np.array(arr * 255.0, dtype=np.uint8), "RGBA" if arr.shape[-1] == 4 else "RGB")
 
             fovy = focal2fov(fov2focal(fovx, image.size[0]), image.size[1])
             FovY = fovx

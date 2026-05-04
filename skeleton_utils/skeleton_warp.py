@@ -115,19 +115,22 @@ class SkeletonWarp(ControlNodeWarp):
 
         node_attrs = {}
         
-        
-        rot_bias = torch.tensor([1., 0, 0, 0]).float().to(x.device)
-        motion_attrs = self.pose_net(t[0])
-        node_attrs['local_rotation'], node_attrs['global_trans'] = motion_attrs['rotation'].reshape(-1,4) + rot_bias, motion_attrs['translation']
+        if 'override_local_rotation' in kwargs and 'override_global_trans' in kwargs:
+            node_attrs['local_rotation'] = kwargs['override_local_rotation']
+            node_attrs['global_trans'] = kwargs['override_global_trans']
+        else:
+            rot_bias = torch.tensor([1., 0, 0, 0]).float().to(x.device)
+            motion_attrs = self.pose_net(t[0])
+            node_attrs['local_rotation'], node_attrs['global_trans'] = motion_attrs['rotation'].reshape(-1,4) + rot_bias, motion_attrs['translation']
         
         node_attrs['t'] = t[0]
         
-        return_dict = self.deform_by_pose(x, node_attrs, motion_mask)
+        return_dict = self.deform_by_pose(x, node_attrs, motion_mask, **kwargs)
         return return_dict 
     
 
     
-    def deform_by_pose(self, x, node_attrs, motion_mask):
+    def deform_by_pose(self, x, node_attrs, motion_mask, override_d_nodes=None, **kwargs):
         x = x.detach()
         local_rot = node_attrs['local_rotation'] 
         global_trans = node_attrs['global_trans']
@@ -136,18 +139,31 @@ class SkeletonWarp(ControlNodeWarp):
         
         # Calculate nn weights: [N, K]
         nn_weight, _, nn_idx = self.cal_nn_weight_skeleton(x=x, nodes=self.nodes)
-    
-        J_transformed, global_transforms = self.chain_product_transform(local_rot_matrix, self.nodes[:,:3])
+        
+        if override_d_nodes is not None:
+            deformed_nodes = override_d_nodes
+            # Translation-only skinning logic
+            node_displacements = deformed_nodes - self.nodes[:, :3]
+            # We want: final_pos = x + sum(w_i * displacement_i) + template_offsets
+            # The code below will add global_trans and template_offsets to Ax_avg.
+            # So we set Ax_avg to (x + sum(...) - global_trans).
+            Ax_avg = x + (node_displacements[nn_idx] * nn_weight[..., None]).sum(dim=1) - global_trans
+            # And we need node_rot for the Gaussian rotations. 
+            # We use identity rotation as we don't have forecasted rotations.
+            node_rot = torch.zeros(self.nodes.shape[0], 4).to(x.device)
+            node_rot[:, 0] = 1.0
+        else:
+            J_transformed, global_transforms = self.chain_product_transform(local_rot_matrix, self.nodes[:,:3])
 
-        global_rotation = global_transforms[:,:3,:3]
-        
-        node_rot = matrix_to_quaternion(global_rotation.detach())  
-        
-        deformed_nodes = J_transformed + global_trans
-        global_translation = global_transforms[:,:3,3] 
-        
-        Ax = torch.einsum('nkab,nkb->nka', global_rotation[nn_idx], (x)[:, None]) + global_translation[nn_idx] 
-        Ax_avg = (Ax * nn_weight[..., None]).sum(dim=1)
+            global_rotation = global_transforms[:,:3,:3]
+            
+            node_rot = matrix_to_quaternion(global_rotation.detach())  
+            
+            deformed_nodes = J_transformed + global_trans
+            global_translation = global_transforms[:,:3,3] 
+            
+            Ax = torch.einsum('nkab,nkb->nka', global_rotation[nn_idx], (x)[:, None]) + global_translation[nn_idx] 
+            Ax_avg = (Ax * nn_weight[..., None]).sum(dim=1)
         
         pose = local_rot.detach().reshape(-1)[None].expand(x.shape[0], -1)
         self.update_template_offsets(x, pose)
